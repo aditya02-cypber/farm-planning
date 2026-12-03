@@ -1,12 +1,18 @@
 # ============ STEP 1: LOAD MODULES ============
-import os
 import json
+import logging
+import re
+
 import pandas as pd
 import streamlit as st
 
-from langgraph.prebuilt import create_react_agent
-from langchain_core.tools import tool
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.tools import tool
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langgraph.prebuilt import create_react_agent
+
+# Tried in this order. If one is busy or failing, the next one is used.
+MODEL_CANDIDATES = ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
 
 # =============STEP 2: PAGE CONFIG & BACKGROUND=====================
 st.set_page_config(
@@ -70,8 +76,7 @@ st.markdown(
 st.title("🌾 Farm Planning & Profit Estimator (AGR-02)")
 st.caption("Agent + Calculator Tool · Season/Location Crop Recommendation · Profit Estimation")
 
-GOOGLE_API_KEY = st.sidebar.text_input("GOOGLE_API_KEY", type="password")
-os.environ["GOOGLE_API_KEY"] = GOOGLE_API_KEY
+GOOGLE_API_KEY = st.sidebar.text_input("GOOGLE_API_KEY", type="password").strip()
 
 # ==================== STEP 3: STATIC KNOWLEDGE BASE ====================
 # Simple season/location -> crop suitability table.
@@ -154,6 +159,33 @@ def estimate_profit(crop: str, land_acres: float, total_cost_rs: float,
     }
 
 
+def offline_answer(question: str) -> str:
+    """Answer simple questions from the local tables when Gemini is unavailable."""
+    q = question.lower()
+    parts = []
+
+    season = next((s for s in CROP_DATA if re.search(rf"\b{s}\b", q)), None)
+    region = next((r for r in ["north", "south", "east", "west"] if re.search(rf"\b{r}(ern)?\b", q)), None)
+    if season and region:
+        parts.append(f"Recommended crops for **{season}** season in the **{region}**: "
+                     f"{', '.join(CROP_DATA[season][region])}.")
+
+    crop = next((c for c in CROP_ECONOMICS if re.search(rf"\b{re.escape(c)}(?!\w)", q)), None)
+    acres = re.search(r"(\d+(?:\.\d+)?)\s*acres?\b", q)
+    cost = (re.search(r"(?:₹|\brs\.?|\binr)\s*([\d,]+(?:\.\d+)?)", q)
+            or re.search(r"\bcost\s*(?:of|is|:)?\s*([\d,]+(?:\.\d+)?)", q))
+    if crop and acres and cost and cost.group(1).replace(",", ""):
+        r = estimate_profit(crop, float(acres.group(1)), float(cost.group(1).replace(",", "")))
+        parts.append(f"Estimate for **{crop}** on {r['land_acres']} acres: revenue ₹{r['gross_revenue_rs']:,.0f}, "
+                     f"net profit **₹{r['net_profit_rs']:,.0f}** (ROI {r['roi_percent']}%). "
+                     f"Based on average data, not a guarantee.")
+
+    if not parts:
+        return ("I couldn't read that offline. Mention a season (kharif/rabi/zaid) and region "
+                "(north/south/east/west), or a crop, acres and cost (e.g. rice, 3 acres, ₹40000).")
+    return "\n\n".join(parts)
+
+
 # ==================== STEP 5: LANGCHAIN TOOLS ====================
 @tool
 def crop_recommendation_tool(season: str, region: str) -> str:
@@ -215,13 +247,35 @@ Always use the tools for factual/numeric answers instead of guessing. If the use
 details ask a short clarifying question before calling a tool. Explain results in simple, farmer-friendly
 language, and mention profit figures are estimates based on average data, not a guarantee."""
 
-@st.cache_resource
-def build_agent(_api_key):
-    return create_react_agent(
-        model="google_genai:gemini-3.6-flash",
-        tools=TOOLS,
-        prompt=SYSTEM_PROMPT,
+# No leading underscore on api_key: a changed key must build a new agent.
+@st.cache_resource(show_spinner=False)
+def build_agent(api_key: str, model_name: str):
+    llm = ChatGoogleGenerativeAI(
+        model=model_name,
+        google_api_key=api_key,
+        max_retries=3,
+        timeout=60,
     )
+    return create_react_agent(model=llm, tools=TOOLS, prompt=SYSTEM_PROMPT)
+
+
+def ask_agent(api_key: str, messages: list):
+    """Return (answer, None) on success, or (None, error_text) if every model fails."""
+    errors = []
+    for model_name in MODEL_CANDIDATES:
+        try:
+            response = build_agent(api_key, model_name).invoke({"messages": messages})
+            answer = extract_text(response["messages"][-1].content)
+            if answer.strip():
+                return answer, None
+            errors.append(f"{model_name}: empty reply")
+        except Exception as e:  # keep the app alive whatever the API does
+            logging.exception("Gemini call failed for %s", model_name)
+            message = str(e).replace(api_key, "***")
+            errors.append(f"{model_name}: {type(e).__name__}: {message[:300]}")
+            if "API_KEY_INVALID" in message or "API key not valid" in message:
+                break  # another model will not fix a bad key
+    return None, "\n\n".join(errors)
 
 # ==================== STEP 7: TABBED LAYOUT ====================
 tab_chat, tab_calc = st.tabs(["💬 Chat Advisor", "🧮 Profit Calculator"])
@@ -247,14 +301,17 @@ with tab_chat:
             with st.chat_message("user"):
                 st.write(user_question)
 
-            agent = build_agent(GOOGLE_API_KEY)
-
             with st.chat_message("assistant"):
                 with st.spinner("Thinking..."):
                     history_msgs = st.session_state.chat_history + [HumanMessage(content=user_question)]
-                    response = agent.invoke({"messages": history_msgs})
-                    answer = extract_text(response["messages"][-1].content)
-                    st.write(answer)
+                    answer, error = ask_agent(GOOGLE_API_KEY, history_msgs)
+                if error:
+                    st.warning("Gemini is unavailable right now, so this answer comes from the built-in tables.")
+                    answer = offline_answer(user_question)
+                st.write(answer)
+                if error:
+                    with st.expander("Error details"):
+                        st.code(error)
 
             st.session_state.chat_history.append(HumanMessage(content=user_question))
             st.session_state.chat_history.append(AIMessage(content=answer))
