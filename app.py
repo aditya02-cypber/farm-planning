@@ -9,10 +9,24 @@ import streamlit as st
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langgraph.prebuilt import create_react_agent
+
+# langchain>=1.0 provides create_agent; fall back to the older langgraph helper if needed.
+try:
+    from langchain.agents import create_agent
+
+    def make_agent(llm, tools, system_prompt):
+        return create_agent(model=llm, tools=tools, system_prompt=system_prompt)
+except ImportError:  # pragma: no cover
+    from langgraph.prebuilt import create_react_agent
+
+    def make_agent(llm, tools, system_prompt):
+        return create_react_agent(model=llm, tools=tools, prompt=system_prompt)
 
 # Tried in this order. If one is busy or failing, the next one is used.
-MODEL_CANDIDATES = ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+MODEL_CANDIDATES = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
+
+# Only the last N messages are sent to the model (keeps requests small; starts on a user turn).
+MAX_HISTORY_MESSAGES = 19
 
 # =============STEP 2: PAGE CONFIG & BACKGROUND=====================
 st.set_page_config(
@@ -30,6 +44,7 @@ st.markdown(
     f"""
     <style>
     [data-testid="stAppViewContainer"] {{
+        background-color: #1b2a1b;
         background-image: linear-gradient(rgba(10, 20, 10, 0.55), rgba(10, 20, 10, 0.65)),
                            url("{BACKGROUND_IMAGE_URL}");
         background-size: cover;
@@ -54,6 +69,11 @@ st.markdown(
         padding: 1px 4px;
         border-radius: 4px;
     }}
+    [data-testid="stAlert"] {{
+        background-color: rgba(255, 255, 255, 0.92);
+        border-radius: 12px;
+    }}
+    [data-testid="stAlert"] * {{ color: #1a1a1a !important; }}
     [data-testid="stMetric"] {{
         background-color: rgba(0, 0, 0, 0.35);
         border: 1px solid rgba(255, 255, 255, 0.25);
@@ -77,6 +97,9 @@ st.title("🌾 Farm Planning & Profit Estimator (AGR-02)")
 st.caption("Agent + Calculator Tool · Season/Location Crop Recommendation · Profit Estimation")
 
 GOOGLE_API_KEY = st.sidebar.text_input("GOOGLE_API_KEY", type="password").strip()
+
+if st.sidebar.button("🗑️ Clear chat"):
+    st.session_state.chat_history = []
 
 # ==================== STEP 3: STATIC KNOWLEDGE BASE ====================
 # Simple season/location -> crop suitability table.
@@ -102,6 +125,7 @@ CROP_DATA = {
 }
 
 # Rough average market price (Rs/quintal) and yield (quintal/acre) reference table.
+# NOTE: demo figures — update against current MSP / mandi prices before real use.
 CROP_ECONOMICS = {
     "rice":        {"yield_per_acre": 22, "price_per_quintal": 2100},
     "maize":       {"yield_per_acre": 25, "price_per_quintal": 1900},
@@ -129,22 +153,34 @@ CROP_ECONOMICS = {
 # ==================== STEP 4: CORE LOGIC (plain functions, reused by tools + UI) ====================
 def estimate_profit(crop: str, land_acres: float, total_cost_rs: float,
                      yield_per_acre_override: float = 0, price_per_quintal_override: float = 0) -> dict:
-    """Core profit-estimation logic. Raises ValueError if crop is unknown and no overrides given."""
+    """Core profit-estimation logic.
+
+    Raises ValueError for invalid inputs, or if the crop is unknown and both overrides
+    are not supplied. An override only applies when it is greater than 0.
+    """
+    if land_acres <= 0:
+        raise ValueError("land_acres must be greater than 0.")
+    if total_cost_rs < 0:
+        raise ValueError("total_cost_rs cannot be negative.")
+
     crop_key = crop.strip().lower()
     econ = CROP_ECONOMICS.get(crop_key)
-    if not econ and (not yield_per_acre_override or not price_per_quintal_override):
+    has_yield_override = yield_per_acre_override > 0
+    has_price_override = price_per_quintal_override > 0
+    if not econ and not (has_yield_override and has_price_override):
         raise ValueError(
             f"No default economic data for '{crop}'. Supply yield_per_acre_override and "
             f"price_per_quintal_override, or pick a known crop."
         )
 
-    yield_per_acre = yield_per_acre_override or econ["yield_per_acre"]
-    price_per_quintal = price_per_quintal_override or econ["price_per_quintal"]
+    yield_per_acre = yield_per_acre_override if has_yield_override else econ["yield_per_acre"]
+    price_per_quintal = price_per_quintal_override if has_price_override else econ["price_per_quintal"]
 
     total_yield = yield_per_acre * land_acres
     gross_revenue = total_yield * price_per_quintal
     net_profit = gross_revenue - total_cost_rs
-    roi_pct = (net_profit / total_cost_rs * 100) if total_cost_rs > 0 else 0
+    # ROI is undefined when there is no cost.
+    roi_pct = round(net_profit / total_cost_rs * 100, 2) if total_cost_rs > 0 else None
 
     return {
         "crop": crop,
@@ -155,8 +191,18 @@ def estimate_profit(crop: str, land_acres: float, total_cost_rs: float,
         "gross_revenue_rs": round(gross_revenue, 2),
         "total_cost_rs": total_cost_rs,
         "net_profit_rs": round(net_profit, 2),
-        "roi_percent": round(roi_pct, 2),
+        "roi_percent": roi_pct,
     }
+
+
+def _first_mention(candidates, text, pattern_fn):
+    """Return the candidate that appears earliest in text (or None)."""
+    best, best_pos = None, None
+    for c in candidates:
+        m = re.search(pattern_fn(c), text)
+        if m and (best_pos is None or m.start() < best_pos):
+            best, best_pos = c, m.start()
+    return best
 
 
 def offline_answer(question: str) -> str:
@@ -164,21 +210,27 @@ def offline_answer(question: str) -> str:
     q = question.lower()
     parts = []
 
-    season = next((s for s in CROP_DATA if re.search(rf"\b{s}\b", q)), None)
-    region = next((r for r in ["north", "south", "east", "west"] if re.search(rf"\b{r}(ern)?\b", q)), None)
+    season = _first_mention(CROP_DATA, q, lambda s: rf"(?<![\w-]){s}(?![\w-])")
+    region = _first_mention(["north", "south", "east", "west"], q,
+                            lambda r: rf"(?<![\w-]){r}(?:ern)?(?![\w-])")
     if season and region:
         parts.append(f"Recommended crops for **{season}** season in the **{region}**: "
                      f"{', '.join(CROP_DATA[season][region])}.")
 
-    crop = next((c for c in CROP_ECONOMICS if re.search(rf"\b{re.escape(c)}(?!\w)", q)), None)
+    crop = _first_mention(CROP_ECONOMICS, q, lambda c: rf"\b{re.escape(c)}(?!\w)")
     acres = re.search(r"(\d+(?:\.\d+)?)\s*acres?\b", q)
     cost = (re.search(r"(?:₹|\brs\.?|\binr)\s*([\d,]+(?:\.\d+)?)", q)
-            or re.search(r"\bcost\s*(?:of|is|:)?\s*([\d,]+(?:\.\d+)?)", q))
-    if crop and acres and cost and cost.group(1).replace(",", ""):
-        r = estimate_profit(crop, float(acres.group(1)), float(cost.group(1).replace(",", "")))
-        parts.append(f"Estimate for **{crop}** on {r['land_acres']} acres: revenue ₹{r['gross_revenue_rs']:,.0f}, "
-                     f"net profit **₹{r['net_profit_rs']:,.0f}** (ROI {r['roi_percent']}%). "
-                     f"Based on average data, not a guarantee.")
+            or re.search(r"\b(?:cost|budget|investment|invest)\s*(?:of|is|:)?\s*([\d,]+(?:\.\d+)?)", q))
+    cost_value = cost.group(1).replace(",", "") if cost else ""
+    if crop and acres and cost_value:
+        try:
+            r = estimate_profit(crop, float(acres.group(1)), float(cost_value))
+            roi_text = f"{r['roi_percent']}%" if r["roi_percent"] is not None else "N/A"
+            parts.append(f"Estimate for **{crop}** on {r['land_acres']} acres: revenue ₹{r['gross_revenue_rs']:,.0f}, "
+                         f"net profit **₹{r['net_profit_rs']:,.0f}** (ROI {roi_text}). "
+                         f"Based on average data, not a guarantee.")
+        except ValueError as e:
+            parts.append(str(e))
 
     if not parts:
         return ("I couldn't read that offline. Mention a season (kharif/rabi/zaid) and region "
@@ -248,15 +300,15 @@ details ask a short clarifying question before calling a tool. Explain results i
 language, and mention profit figures are estimates based on average data, not a guarantee."""
 
 # No leading underscore on api_key: a changed key must build a new agent.
-@st.cache_resource(show_spinner=False)
+@st.cache_resource(show_spinner=False, max_entries=8)
 def build_agent(api_key: str, model_name: str):
     llm = ChatGoogleGenerativeAI(
         model=model_name,
         google_api_key=api_key,
-        max_retries=3,
-        timeout=60,
+        max_retries=2,
+        timeout=45,
     )
-    return create_react_agent(model=llm, tools=TOOLS, prompt=SYSTEM_PROMPT)
+    return make_agent(llm, TOOLS, SYSTEM_PROMPT)
 
 
 def ask_agent(api_key: str, messages: list):
@@ -270,8 +322,8 @@ def ask_agent(api_key: str, messages: list):
                 return answer, None
             errors.append(f"{model_name}: empty reply")
         except Exception as e:  # keep the app alive whatever the API does
-            logging.exception("Gemini call failed for %s", model_name)
             message = str(e).replace(api_key, "***")
+            logging.warning("Gemini call failed for %s: %s", model_name, type(e).__name__)
             errors.append(f"{model_name}: {type(e).__name__}: {message[:300]}")
             if "API_KEY_INVALID" in message or "API key not valid" in message:
                 break  # another model will not fix a bad key
@@ -303,7 +355,8 @@ with tab_chat:
 
             with st.chat_message("assistant"):
                 with st.spinner("Thinking..."):
-                    history_msgs = st.session_state.chat_history + [HumanMessage(content=user_question)]
+                    history_msgs = (st.session_state.chat_history
+                                    + [HumanMessage(content=user_question)])[-MAX_HISTORY_MESSAGES:]
                     answer, error = ask_agent(GOOGLE_API_KEY, history_msgs)
                 if error:
                     st.warning("Gemini is unavailable right now, so this answer comes from the built-in tables.")
@@ -341,7 +394,8 @@ with tab_calc:
         m1.metric("Expected Yield", f"{result['total_expected_yield_quintal']} qtl")
         m2.metric("Gross Revenue", f"₹{result['gross_revenue_rs']:,.0f}")
         m3.metric("Net Profit", f"₹{result['net_profit_rs']:,.0f}")
-        m4.metric("ROI", f"{result['roi_percent']:.1f}%")
+        roi = result["roi_percent"]
+        m4.metric("ROI", f"{roi:.1f}%" if roi is not None else "N/A")
 
         st.markdown("##### Profit Sensitivity to Market Price (±20%)")
         price = result["assumed_price_per_quintal_rs"]
@@ -359,10 +413,11 @@ with tab_calc:
         st.markdown("##### Download Report")
         report_df = pd.DataFrame([result])
         csv_bytes = report_df.to_csv(index=False).encode("utf-8")
+        safe_name = re.sub(r"[^\w\-]+", "_", str(result["crop"]).strip()).strip("_") or "crop"
         st.download_button(
             "Download Estimate as CSV",
             data=csv_bytes,
-            file_name=f"{result['crop']}_profit_estimate.csv",
+            file_name=f"{safe_name}_profit_estimate.csv",
             mime="text/csv",
         )
     else:
