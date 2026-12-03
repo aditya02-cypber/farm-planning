@@ -1,4 +1,5 @@
 # ============ STEP 1: LOAD MODULES ============
+import difflib
 import json
 import logging
 import re
@@ -105,16 +106,16 @@ if st.sidebar.button("🗑️ Clear chat"):
 # Simple season/location -> crop suitability table.
 CROP_DATA = {
     "kharif": {
-        "north":  ["Rice", "Maize", "Cotton", "Soybean"],
-        "south":  ["Rice", "Groundnut", "Sugarcane", "Millet"],
-        "east":   ["Rice", "Jute", "Maize"],
-        "west":   ["Cotton", "Groundnut", "Bajra"],
+        "north":  ["Rice", "Maize", "Cotton", "Soybean", "Arhar (Tur)", "Urad"],
+        "south":  ["Rice", "Groundnut", "Sugarcane", "Millet", "Ragi", "Chilli"],
+        "east":   ["Rice", "Jute", "Maize", "Urad"],
+        "west":   ["Cotton", "Groundnut", "Bajra", "Arhar (Tur)", "Sesame"],
     },
     "rabi": {
-        "north":  ["Wheat", "Mustard", "Barley", "Gram"],
-        "south":  ["Sorghum (Jowar)", "Sunflower", "Gram"],
-        "east":   ["Wheat", "Lentil", "Mustard"],
-        "west":   ["Wheat", "Gram", "Mustard"],
+        "north":  ["Wheat", "Mustard", "Barley", "Gram", "Potato", "Peas"],
+        "south":  ["Sorghum (Jowar)", "Sunflower", "Gram", "Tomato"],
+        "east":   ["Wheat", "Lentil", "Mustard", "Potato"],
+        "west":   ["Wheat", "Gram", "Mustard", "Onion"],
     },
     "zaid": {
         "north":  ["Watermelon", "Cucumber", "Moong Dal"],
@@ -148,7 +149,56 @@ CROP_ECONOMICS = {
     "moong dal":   {"yield_per_acre": 6,  "price_per_quintal": 8500},
     "vegetables":  {"yield_per_acre": 70, "price_per_quintal": 1200},
     "fodder crops":{"yield_per_acre": 120,"price_per_quintal": 400},
+    "potato":      {"yield_per_acre": 90, "price_per_quintal": 1100},
+    "tomato":      {"yield_per_acre": 100,"price_per_quintal": 1500},
+    "onion":       {"yield_per_acre": 90, "price_per_quintal": 1500},
+    "peas":        {"yield_per_acre": 25, "price_per_quintal": 3000},
+    "chilli":      {"yield_per_acre": 8,  "price_per_quintal": 12000},
+    "arhar (tur)": {"yield_per_acre": 5,  "price_per_quintal": 7500},
+    "urad":        {"yield_per_acre": 5,  "price_per_quintal": 7400},
+    "ragi":        {"yield_per_acre": 8,  "price_per_quintal": 4300},
+    "sesame":      {"yield_per_acre": 3,  "price_per_quintal": 9000},
 }
+
+# Common alternative names -> key in CROP_ECONOMICS.
+CROP_ALIASES = {
+    "paddy": "rice", "dhan": "rice",
+    "corn": "maize", "makka": "maize",
+    "peanut": "groundnut", "moongphali": "groundnut",
+    "pearl millet": "bajra", "finger millet": "ragi", "mandua": "ragi",
+    "chana": "gram", "chickpea": "gram", "bengal gram": "gram",
+    "sorghum": "sorghum (jowar)", "jowar": "sorghum (jowar)",
+    "sarson": "mustard", "rapeseed": "mustard",
+    "masoor": "lentil", "masur": "lentil",
+    "moong": "moong dal", "green gram": "moong dal", "mung": "moong dal",
+    "tur": "arhar (tur)", "arhar": "arhar (tur)", "pigeon pea": "arhar (tur)", "toor": "arhar (tur)",
+    "black gram": "urad", "urad dal": "urad",
+    "soya": "soybean", "soyabean": "soybean", "soya bean": "soybean",
+    "kapas": "cotton", "ganna": "sugarcane", "til": "sesame", "gehu": "wheat",
+    "pea": "peas", "matar": "peas", "chili": "chilli", "mirch": "chilli",
+    "aloo": "potato", "pyaz": "onion", "tamatar": "tomato",
+    "sunflower seeds": "sunflower", "fodder": "fodder crops", "vegetable": "vegetables",
+    "watermelons": "watermelon", "cucumbers": "cucumber",
+}
+
+
+def resolve_crop(name: str):
+    """Map a user-typed crop name to a key in CROP_ECONOMICS (exact, alias, plural, or close spelling)."""
+    key = re.sub(r"\s+", " ", name.strip().lower())
+    if key in CROP_ECONOMICS:
+        return key
+    if key in CROP_ALIASES:
+        return CROP_ALIASES[key]
+    if key.endswith("s") and key[:-1] in CROP_ECONOMICS:
+        return key[:-1]
+    # Match against the name without brackets too, e.g. "arhar" -> "arhar (tur)".
+    for k in CROP_ECONOMICS:
+        if re.sub(r"\s*\(.*?\)", "", k).strip() == key:
+            return k
+    close = difflib.get_close_matches(key, list(CROP_ECONOMICS) + list(CROP_ALIASES), n=1, cutoff=0.8)
+    if close:
+        return CROP_ALIASES.get(close[0], close[0])
+    return None
 
 # ==================== STEP 4: CORE LOGIC (plain functions, reused by tools + UI) ====================
 def estimate_profit(crop: str, land_acres: float, total_cost_rs: float,
@@ -163,14 +213,15 @@ def estimate_profit(crop: str, land_acres: float, total_cost_rs: float,
     if total_cost_rs < 0:
         raise ValueError("total_cost_rs cannot be negative.")
 
-    crop_key = crop.strip().lower()
-    econ = CROP_ECONOMICS.get(crop_key)
+    crop_key = resolve_crop(crop)
+    econ = CROP_ECONOMICS.get(crop_key) if crop_key else None
     has_yield_override = yield_per_acre_override > 0
     has_price_override = price_per_quintal_override > 0
     if not econ and not (has_yield_override and has_price_override):
         raise ValueError(
-            f"No default economic data for '{crop}'. Supply yield_per_acre_override and "
-            f"price_per_quintal_override, or pick a known crop."
+            f"No default economic data for '{crop}'. Supply yield_per_acre_override (quintal/acre) and "
+            f"price_per_quintal_override (Rs/quintal) for this crop, or pick one of: "
+            f"{', '.join(c.title() for c in CROP_ECONOMICS)}."
         )
 
     yield_per_acre = yield_per_acre_override if has_yield_override else econ["yield_per_acre"]
@@ -184,6 +235,7 @@ def estimate_profit(crop: str, land_acres: float, total_cost_rs: float,
 
     return {
         "crop": crop,
+        "matched_crop": crop_key if econ else "custom (user-supplied numbers)",
         "land_acres": land_acres,
         "assumed_yield_per_acre_quintal": yield_per_acre,
         "assumed_price_per_quintal_rs": price_per_quintal,
@@ -217,7 +269,8 @@ def offline_answer(question: str) -> str:
         parts.append(f"Recommended crops for **{season}** season in the **{region}**: "
                      f"{', '.join(CROP_DATA[season][region])}.")
 
-    crop = _first_mention(CROP_ECONOMICS, q, lambda c: rf"\b{re.escape(c)}(?!\w)")
+    crop = _first_mention(list(CROP_ECONOMICS) + list(CROP_ALIASES), q,
+                          lambda c: rf"\b{re.escape(c)}(?!\w)")
     acres = re.search(r"(\d+(?:\.\d+)?)\s*acres?\b", q)
     cost = (re.search(r"(?:₹|\brs\.?|\binr)\s*([\d,]+(?:\.\d+)?)", q)
             or re.search(r"\b(?:cost|budget|investment|invest)\s*(?:of|is|:)?\s*([\d,]+(?:\.\d+)?)", q))
@@ -295,7 +348,9 @@ You help with two things:
 1. Recommending suitable crops for a season (kharif/rabi/zaid) and region (north/south/east/west) using crop_recommendation_tool.
 2. Estimating farming profit using profit_calculator_tool (needs crop name, land in acres, total estimated cost in rupees).
 
-Always use the tools for factual/numeric answers instead of guessing. If the user hasn't given enough
+Always use the tools for factual/numeric answers instead of guessing. The profit tool knows many common crops and
+alternative names (e.g. paddy, jowar, chana). If it says a crop is unknown, ask the farmer for their expected yield
+(quintal per acre) and selling price (Rs per quintal) and call the tool again with the override fields. If the user hasn't given enough
 details ask a short clarifying question before calling a tool. Explain results in simple, farmer-friendly
 language, and mention profit figures are estimates based on average data, not a guarantee."""
 
@@ -380,9 +435,16 @@ with tab_calc:
     with c3:
         calc_cost = st.number_input("Total Cost (₹)", min_value=0.0, value=25000.0, step=1000.0, key="calc_cost")
 
+    with st.expander("Crop not in the list? Enter your own yield & price (optional)"):
+        o1, o2 = st.columns(2)
+        with o1:
+            calc_yield = st.number_input("Yield (quintal/acre) — 0 = use default", min_value=0.0, value=0.0, step=1.0, key="calc_yield")
+        with o2:
+            calc_price = st.number_input("Price (₹/quintal) — 0 = use default", min_value=0.0, value=0.0, step=100.0, key="calc_price")
+
     if st.button("Calculate Profit", type="primary"):
         try:
-            result = estimate_profit(calc_crop, calc_land, calc_cost)
+            result = estimate_profit(calc_crop, calc_land, calc_cost, calc_yield, calc_price)
             st.session_state["last_estimate"] = result
         except ValueError as e:
             st.error(str(e))
@@ -404,6 +466,7 @@ with tab_calc:
             adj_price = price * (1 + pct / 100)
             adj = estimate_profit(
                 result["crop"], result["land_acres"], result["total_cost_rs"],
+                yield_per_acre_override=result["assumed_yield_per_acre_quintal"],
                 price_per_quintal_override=adj_price,
             )
             rows.append({"price_change_%": pct, "net_profit_rs": adj["net_profit_rs"]})
